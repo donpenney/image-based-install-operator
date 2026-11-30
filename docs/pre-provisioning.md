@@ -8,7 +8,9 @@ controller-owned annotations for its durable media ownership and does not
 require a CRD change.
 
 Preparation is optional. An ImageClusterInstall without `preProvisioning`
-continues through the existing installation workflow.
+continues through the existing installation workflow. The default deployment
+leaves the callback listener disabled and does not require a callback Service
+or its serving-certificate Secret.
 
 ## Inputs
 
@@ -62,7 +64,26 @@ The server has two separate listeners:
   preparation callbacks. It does not serve either kind of ISO or expose the
   normal `/images/` endpoint.
 
-The development Deployment mounts a separate serving certificate for port 8444.
+For preparation development, deploy the opt-in overlay instead of `make deploy`:
+
+```bash
+bin/kustomize build config/preparation | \
+  oc --kubeconfig /path/to/hub-kubeconfig apply -f -
+```
+
+This overlay adds the callback Service, port, listener environment and separate
+serving-certificate mount. Configure the manager settings above and the network
+policy below before creating an ImageClusterInstall that requests preparation.
+The default deployment and bundle keep the ordinary installation configuration;
+supported ACM enablement remains separate packaging work. Do not switch back to
+the default deployment while a preparation attempt is active.
+
+Setting the server's `PREPARATION_PORT` to an empty string disables the callback
+listener and preparation image routes without changing ordinary image serving.
+When enabling it, both listeners require HTTPS key/certificate settings and
+must use different ports. Missing or invalid settings fail startup before any
+preparation API client is created.
+
 For an externally reachable hostname, configure a matching certificate or a
 trusted HTTPS reverse proxy with a secure backend connection. The callback CA
 bundle must trust the certificate presented at `PREPARATION_BASE_URL`.
@@ -151,7 +172,19 @@ Timeout, failure and deletion use the same teardown barrier. A retry starts only
 after the previous deployment and media are released, with a new attempt ID and
 token. A final failure keeps normal installation gated. Cleanup errors retain
 ownership and finalizers rather than claiming that an in-use server is released.
-BMO owns the `baremetalhost.metal3.io/live-iso-dataimage` and
+Before requesting live ISO boot, IBI-O sets
+`baremetalhost.metal3.io/require-live-iso-dataimage: "true"` on the host in the
+same patch as its image and power request. BMO treats this as an explicit request
+for mandatory configuration, rather than inferring it from a DataImage's
+existence. A missing or deleting required DataImage prevents boot. BMO passes
+`instance_info.ramdisk_configuration_required=true` to Ironic; unsupported boot
+interfaces fail before power-on. Existing callers without this opt-in retain
+their legacy configuration handling, and older active deployments can be adopted
+and removed without the new identity records.
+
+IBI-O removes its request during teardown. Persisted media ownership remains
+binding until BMO acknowledges release, so removing the request does not bypass
+cleanup. BMO owns the `baremetalhost.metal3.io/live-iso-dataimage` and
 `dataimage.metal3.io/deployment-owner` annotations. Preserve these keys in
 GitOps and other automation; do not edit them to request or cancel preparation.
 The DataImage receives an explicit release acknowledgement only after deployment
@@ -171,8 +204,39 @@ binding, replay rejection, checksum/TLS verification, restart recovery, deadline
 retries and cleanup ordering. They do not qualify BMC firmware or actual disk
 preservation.
 
-The next hardware test must cover concurrent media on first boot, static network
-bootstrap, actual seed restoration, success and failure callbacks, restart during
-preparation, cancellation, and handoff into normal IBI installation. Confirm that
-teardown does not clean the prepared disk, no attempt artifacts remain after
-cleanup, and ordinary IBI installation still works without preparation enabled.
+The November 25, 2026 integrated IBI-O/Metal3 run verified concurrent media,
+static networking, actual seed restoration, a success callback, preparation media
+release and normal disk-boot handoff on one Dell XR8620t/iDRAC combination. The
+resulting cluster reached Ready without manual intervention during that attempt.
+
+The November 30, 2026 compatibility run on the same hardware verified:
+
+- The original unmodified IBI live ISO through the legacy BMO/Ironic path,
+  without a DataImage or the new opt-in, including successful seed restoration
+  and a BMO pod replacement during restoration.
+- An ordinary IBI installation without `preProvisioning`, with the preparation
+  listener and its serving-certificate mount disabled. The ICI completed and
+  the OCP 4.22.15 cluster reached Available with its node Ready.
+- Deletion after BMO claimed the preparation media and Ironic began deployment.
+  Finalization removed the ICI, DataImage, attempt Secrets, cache and ownership,
+  leaving the host available, powered off and without mounted media. An in-flight
+  deployment briefly powered the host on after deletion was requested; cleanup
+  waited for deployment release rather than bypassing finalizers.
+- Immediate reuse of that host with the same shared preparation ISO. IBI-O and
+  BMO pod replacements preserved attempt identity, deadlines, immutable Secrets,
+  media ownership, guest boot ID and restoration-service start time. IBI-O
+  regenerated its lost `emptyDir` boot cache and verified its checksum.
+- An authenticated guest success callback, preparation media and artifact
+  cleanup, and normal IBI disk-boot handoff on the same ICI. Installation
+  completed with a matching cluster ID, healthy operators and a Ready node.
+
+These were standalone ImageClusterInstall tests, not O-Cloud Manager-driven
+provisioning. Hardware qualification remains limited to one Dell XR8620t with
+iDRAC firmware 7.30.30.51.
+
+Remaining hardware qualification includes failure/missing callbacks, retries,
+Ironic restarts with retained state and with database/publication-state loss,
+and deletion at other boundaries such as disk restoration and artifact cleanup.
+Independently updated component combinations and other Redfish implementations
+also need qualification. These checks and full O-Cloud Manager integration remain
+separate from the successful tests above.

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -17,7 +18,6 @@ import (
 	configclientset "github.com/openshift/client-go/config/clientset/versioned"
 	crtls "github.com/openshift/controller-runtime-common/pkg/tls"
 	"github.com/sirupsen/logrus"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -26,7 +26,9 @@ import (
 	"github.com/openshift/image-based-install-operator/internal/imageserver"
 	"github.com/openshift/image-based-install-operator/internal/preparation"
 	"github.com/openshift/image-based-install-operator/internal/tlsconfig"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -35,7 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
-var Options struct {
+type serverOptions struct {
 	PreparationPort          string `envconfig:"PREPARATION_PORT"`
 	PreparationHTTPSKeyFile  string `envconfig:"PREPARATION_HTTPS_KEY_FILE"`
 	PreparationHTTPSCertFile string `envconfig:"PREPARATION_HTTPS_CERT_FILE"`
@@ -44,6 +46,8 @@ var Options struct {
 	HTTPSKeyFile             string `envconfig:"HTTPS_KEY_FILE"`
 	HTTPSCertFile            string `envconfig:"HTTPS_CERT_FILE"`
 }
+
+var Options serverOptions
 
 func main() {
 	opts := zap.Options{
@@ -56,8 +60,7 @@ func main() {
 	log := logrus.New()
 	log.SetReportCaller(true)
 
-	err := envconfig.Process("fileserver", &Options)
-	if err != nil {
+	if err := envconfig.Process("fileserver", &Options); err != nil {
 		log.Fatalf("Failed to process config: %s", err)
 	}
 
@@ -71,30 +74,22 @@ func main() {
 		WorkDir:    workDir,
 		ConfigsDir: filepath.Join(Options.DataDir, "namespaces"),
 	}
-	http.Handle("/images/", s)
+	imageMux := http.NewServeMux()
+	imageMux.Handle("/images/", s)
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%s", Options.Port),
+		Handler:           imageMux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	var preparationServer *http.Server
-	if Options.PreparationPort != "" {
-		if Options.PreparationHTTPSKeyFile == "" || Options.PreparationHTTPSCertFile == "" || Options.HTTPSKeyFile == "" || Options.HTTPSCertFile == "" {
-			log.Fatal("Preparation requires HTTPS certificates on both listeners")
-		}
-		scheme := runtime.NewScheme()
-		if err := v1alpha1.AddToScheme(scheme); err != nil {
-			log.Fatal(err)
-		}
-		if err := corev1.AddToScheme(scheme); err != nil {
-			log.Fatal(err)
-		}
-		apiClient, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	preparationServer, preparationErr := newPreparationServer(Options, imageMux, func() (client.Client, error) {
+		restConfig, err := ctrl.GetConfig()
 		if err != nil {
-			log.Fatal(err)
+			return nil, err
 		}
-		handler := &preparation.Handler{Client: apiClient, DataDir: Options.DataDir}
-		http.Handle("/preparation-images/", handler.ImageMux())
-		preparationServer = &http.Server{Addr: ":" + Options.PreparationPort, Handler: handler.CallbackMux(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 8192}
+		return client.New(restConfig, client.Options{Scheme: preparationScheme()})
+	})
+	if preparationErr != nil {
+		log.Fatal(preparationErr)
 	}
 
 	watchCtx, watchCancel := context.WithCancel(context.Background())
@@ -169,6 +164,47 @@ func main() {
 	} else {
 		log.Info("server terminated gracefully")
 	}
+}
+
+func preparationScheme() *runtime.Scheme {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(v1alpha1.AddToScheme(scheme))
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	return scheme
+}
+
+// A disabled listener must not require callback certificates, Kubernetes
+// credentials or preparation handlers for ordinary image serving to work.
+func newPreparationServer(options serverOptions, imageMux *http.ServeMux, newClient func() (client.Client, error)) (*http.Server, error) {
+	if options.PreparationPort == "" {
+		return nil, nil
+	}
+	port, err := strconv.Atoi(options.PreparationPort)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid preparation listener port %q", options.PreparationPort)
+	}
+	imagePort, _ := strconv.Atoi(options.Port)
+	if port == imagePort {
+		return nil, fmt.Errorf("preparation and image listeners must use different ports")
+	}
+	if options.PreparationHTTPSKeyFile == "" || options.PreparationHTTPSCertFile == "" || options.HTTPSKeyFile == "" || options.HTTPSCertFile == "" {
+		return nil, fmt.Errorf("preparation requires HTTPS certificates on both listeners")
+	}
+	apiClient, err := newClient()
+	if err != nil {
+		return nil, fmt.Errorf("create preparation API client: %w", err)
+	}
+	handler := &preparation.Handler{Client: apiClient, DataDir: options.DataDir}
+	imageMux.Handle("/preparation-images/", handler.ImageMux())
+	return &http.Server{
+		Addr:              ":" + options.PreparationPort,
+		Handler:           handler.CallbackMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    8192,
+	}, nil
 }
 
 func watchAndExitOnTLSChange(ctx context.Context, log *logrus.Logger, configClient configclientset.Interface, current tlsconfig.TLSConfigResult, requestShutdown chan<- struct{}) {

@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: image-based-install-operator
+  namespace: image-based-install-operator
+spec:
+  template:
+    spec:
+      containers:
+      - name: server
+        env:
+        - name: PREPARATION_PORT
+          value: "8444"
+        - name: PREPARATION_HTTPS_KEY_FILE
+          value: /preparation-certs/tls.key
+        - name: PREPARATION_HTTPS_CERT_FILE
+          value: /preparation-certs/tls.crt
+        ports:
+        - name: preparation
+          containerPort: 8444
+        volumeMounts:
+        - name: preparation-certs
+          mountPath: /preparation-certs
+      volumes:
+      - name: preparation-certs
+        secret:
+          secretName: ibi-preparation-serving-certs

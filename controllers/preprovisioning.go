@@ -32,6 +32,9 @@ import (
 	"github.com/openshift/image-based-install-operator/internal/preparation"
 )
 
+// Keep this request separate from BMO's controller-owned media identity.
+const requiredLiveISODataImage = "baremetalhost.metal3.io/require-live-iso-dataimage"
+
 const preparationOwner = "imageclusterinstall.extensions.hive.openshift.io/preparation-owner"
 const preparationPoll = 5 * time.Second
 
@@ -404,6 +407,10 @@ func (r *ImageClusterInstallReconciler) reconcilePreparationBoot(ctx context.Con
 			return ctrl.Result{}, fmt.Errorf("required preparation DataImage changed before boot")
 		}
 		patch := client.MergeFromWithOptions(host.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		if host.Annotations == nil {
+			host.Annotations = map[string]string{}
+		}
+		host.Annotations[requiredLiveISODataImage] = "true"
 		host.Spec.Image = &bmhv1.Image{URL: s.BootURL, DiskFormat: ptr.To("live-iso")}
 		host.Spec.Online = true
 		return ctrl.Result{RequeueAfter: preparationPoll}, r.Patch(ctx, host, patch)
@@ -470,6 +477,7 @@ func (r *ImageClusterInstallReconciler) stopPreparation(ctx context.Context, ici
 		patch := client.MergeFromWithOptions(host.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		host.Spec.Image = nil
 		host.Spec.ExternallyProvisioned = false
+		delete(host.Annotations, requiredLiveISODataImage)
 		return wait, r.Patch(ctx, host, patch)
 	}
 	if host.Status.Provisioning.State != bmhv1.StateAvailable {
@@ -537,6 +545,7 @@ func (r *ImageClusterInstallReconciler) finishPreparation(ctx context.Context, i
 		}
 		patch := client.MergeFromWithOptions(host.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		delete(host.Annotations, preparationOwner)
+		delete(host.Annotations, requiredLiveISODataImage)
 		return ctrl.Result{}, r.Patch(ctx, host, patch)
 	}
 	if s.Result == "success" {
@@ -547,6 +556,7 @@ func (r *ImageClusterInstallReconciler) finishPreparation(ctx context.Context, i
 		}
 		patch := client.MergeFromWithOptions(host.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		host.Spec.ExternallyProvisioned = true
+		delete(host.Annotations, requiredLiveISODataImage)
 		// Normal host configuration sets ibioManagedBMH when it requests disk
 		// boot. Setting it here would suppress that power-on request.
 		if err := r.Patch(ctx, host, patch); err != nil {

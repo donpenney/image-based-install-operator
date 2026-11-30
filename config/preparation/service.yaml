@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: image-based-install-preparation
+  namespace: image-based-install-operator
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: ibi-preparation-serving-certs
+spec:
+  ports:
+  - name: preparation
+    port: 8444
+    targetPort: preparation
+    protocol: TCP
+  selector:
+    app: image-based-install-operator

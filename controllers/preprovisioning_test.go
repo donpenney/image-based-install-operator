@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,9 @@ func (f *preparationFixture) boot(t *testing.T) {
 			}
 		}
 		if f.host.Spec.Online && f.host.Spec.Image != nil {
+			if f.host.Annotations[requiredLiveISODataImage] != "true" {
+				t.Fatal("preparation requested boot without mandatory configuration media")
+			}
 			f.host.Status.PoweredOn = true
 			f.host.Status.Provisioning.State = bmhv1.StateProvisioned
 			if err := f.client.Status().Update(t.Context(), f.host); err != nil {
@@ -213,6 +217,9 @@ func TestPreparationSuccessSurvivesReconcilerRestartAndPreservesDisk(t *testing.
 	f.tick(t) // Clear spec.image only after power-off.
 	if f.host.Spec.Image != nil {
 		t.Fatal("did not request live deployment teardown")
+	}
+	if _, present := f.host.Annotations[requiredLiveISODataImage]; present {
+		t.Fatal("teardown retained the configuration request for the next installation")
 	}
 	f.tick(t) // BMO has not acknowledged available yet.
 	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(f.host), image); err != nil {
@@ -670,5 +677,21 @@ func TestOptionalClusterDeploymentReference(t *testing.T) {
 				t.Fatal("an absent or empty reference must not resolve a deployment")
 			}
 		})
+	}
+}
+
+func TestPreparationAbsentLeavesOrdinaryHostUntouched(t *testing.T) {
+	f := newPreparationFixture(t)
+	f.ici.Spec.PreProvisioning = nil
+	before := f.host.DeepCopy()
+	// No client or preparation endpoint is available: the ordinary path must
+	// not use either when preparation was never requested.
+	r := &ImageClusterInstallReconciler{}
+	stop, result, err := r.reconcilePreparation(t.Context(), f.ici, f.host, &hivev1.ClusterInstallCondition{})
+	if stop || !result.IsZero() || err != nil {
+		t.Fatalf("ordinary installation entered preparation: stop=%v result=%v error=%v", stop, result, err)
+	}
+	if !reflect.DeepEqual(before, f.host) || f.ici.Status.PreProvisioning != nil {
+		t.Fatal("preparation-disabled reconciliation changed the host or created preparation state")
 	}
 }
