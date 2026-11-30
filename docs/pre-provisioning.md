@@ -234,8 +234,31 @@ These were standalone ImageClusterInstall tests, not O-Cloud Manager-driven
 provisioning. Hardware qualification remains limited to one Dell XR8620t with
 iDRAC firmware 7.30.30.51.
 
-Remaining hardware qualification includes failure/missing callbacks, retries,
-Ironic restarts with retained state and with database/publication-state loss,
+Additional recovery tests on November 30 verified:
+
+- A four-minute attempt timeout, one retry and a fixed overall deadline. Both
+  attempts booted with concurrent media and timed out before completion. The
+  retry used a new identity, token and immutable configuration, after positive
+  release of the previous deployment. Exhausting the budget left normal
+  installation gated, the host off and the preparation media and attempt
+  artifacts removed. Deleting the failed ICI released its frozen inputs and
+  remaining host claim without manual intervention.
+- A real guest failure and successful retry. After target and attempt checks,
+  the test killed the first attempt's preparation service. Its existing
+  `OnFailure` unit reported an authenticated failure. Cleanup completed before
+  the second attempt started on a fresh boot with the new payload. That attempt
+  restored the seed, precached all 145 images, reported success and completed
+  normal IBI installation to a healthy cluster on the same ICI.
+
+The short-budget test did not simulate a callback-network outage after successful
+preparation. In the tested OpenShift Ironic image, the startup helper copies a
+bundled SQLite template over the runtime database before starting Ironic.
+Retaining pod volumes alone therefore does not prove retained-state recovery.
+No Ironic restart was performed in these recovery tests, and they do not establish
+how the new media ownership protocol recovers after that database replacement.
+
+Remaining hardware qualification includes other guest failures, unavailable
+callback delivery after preparation, Ironic restart/database/publication loss,
 and deletion at other boundaries such as disk restoration and artifact cleanup.
 Independently updated component combinations and other Redfish implementations
 also need qualification. These checks and full O-Cloud Manager integration remain
