@@ -251,15 +251,146 @@ Additional recovery tests on November 30 verified:
   normal IBI installation to a healthy cluster on the same ICI.
 
 The short-budget test did not simulate a callback-network outage after successful
-preparation. In the tested OpenShift Ironic image, the startup helper copies a
-bundled SQLite template over the runtime database before starting Ironic.
-Retaining pod volumes alone therefore does not prove retained-state recovery.
-No Ironic restart was performed in these recovery tests, and they do not establish
-how the new media ownership protocol recovers after that database replacement.
+preparation.
+
+### Ironic database-state loss
+
+In the tested OpenShift Ironic image, the startup helper copies a bundled SQLite
+template over the runtime database before starting Ironic. Retaining pod volumes
+alone therefore does not prove retained-state recovery.
+
+A separate November 30 test isolated database-state loss to the disposable target.
+After confirming its preparation deployment was active and both ISOs were
+attached, the test briefly paused its BMH reconciliation, placed only its Ironic
+node in maintenance, and deleted that Ironic record through the API. It then
+resumed BMH reconciliation. The BMH, DataImage, ICI, published ISO files, physical
+power state and both mounted ISOs were retained. Other Ironic nodes were checked
+before and after and remained unchanged. This models loss of one node's database
+record; it is not a full Ironic container or pod restart.
+
+Recovery failed in the tested implementation:
+
+- BMO registered a replacement Ironic node with the ramdisk deploy interface,
+  but did not restore its live ISO boot information, mandatory configuration
+  requirement or deployment media identity.
+- Adoption failed because the replacement node had no boot ISO or kernel/ramdisk
+  information. A new Ironic node alone was insufficient to recover the deployment.
+- IBI-O detected the BMO failure, revoked the callback token and requested
+  power-off. BMO continued attempting adoption before reaching power management,
+  leaving the ICI in `Stopping`, with the server still on and its media attached.
+  Ownership and finalizers remained held; cleanup was not reported complete and
+  normal IBI installation did not start.
+
+This exposes a required recovery change, not a successful qualification. The
+recovery contract and its regression tests must cover:
+
+- Durable host, attempt, boot and configuration media identity sufficient to
+  recover after Ironic loses its database, including a loss before BMO first
+  observes successful attachment. Ironic's database and retained publication
+  files cannot be the only ownership evidence.
+- Reconstruction of the required Ironic boot/configuration settings without
+  reprovisioning or interrupting a guest that is already running. If continuity
+  cannot be proven, the controller must follow a safe failure/cleanup path.
+- Power-off and teardown after adoption failure. Cleanup must verify release of
+  the claimed media before acknowledging completion, and preserve unrelated or
+  unidentifiable media rather than falling back to type-wide ejection.
+- Database loss during boot, steady-state preparation and teardown; loss of
+  publication files; and ICI deletion during recovery. A real container or pod
+  restart must also be qualified separately from the targeted record-loss test.
+
+A follow-up BMO/Ironic implementation adds a publication acknowledgement
+barrier: Ironic publishes the images and holds deployment while BMO journals
+the publication identity in Kubernetes annotations, before either ISO is
+inserted or the host boots. Re-registration restores the original Ironic UUID,
+source inputs and media identity. Shutdown bypasses failed adoption; selective
+teardown can recover without downloading sources. Later power-on and reboot
+requests also require the acknowledged media identities. This adds no Metal3
+CRD fields or RBAC permissions and needs no IBI-O implementation change.
+
+The follow-up has unit coverage for database-record loss, lost publications,
+partial insertion while off, preservation of a running guest and unrelated
+media, failed journal writes, actual conductor deployment hold, and shutdown
+after adoption failure. At that point these were unit-test results; the
+implementation still required matching rebuilt images and a fresh journaled
+hardware test. An old prototype attempt without the journal cannot infer its
+lost ownership from occupied BMC slots; restoring a verified pre-fault backup
+for test cleanup must not be counted as automatic recovery.
+
+The first journaled lab attempt on December 1 did not reach boot. Ironic
+published the images and BMO persisted their identity, but the node API
+rejected the acknowledgement PATCH while in `deploy hold`. The attempt timed
+out with the server off and both media slots empty; no database-loss fault was
+injected. Reviewing that path also found that ordinary `unhold` waits for an
+agent heartbeat and held-deployment cancellation requires `abort`.
+
+The follow-up correction restricts held-state PATCH access to the matching
+acknowledgement and teardown intent, explicitly schedules the agentless ramdisk
+continuation, retries interrupted unhold transitions and uses `abort` for
+cancellation. Regression tests exercise the node HTTP API and actual conductor
+state transitions, in addition to BMO's provider calls.
+
+A subsequent December 1 run with rebuilt images verified the acknowledgement
+and agentless continuation on hardware. After the preparation service started,
+the test removed only the target's Ironic record while preserving its BMH,
+DataImage, ICI, published files, power and inserted media. BMO recreated the
+original Ironic UUID, restored frozen inputs and the journaled media identity,
+and completed adoption in approximately 30 seconds. The live guest's boot ID,
+preparation-service invocation ID and service start time remained unchanged;
+preparation continued without a reboot. The other Ironic node remained
+unchanged. This qualifies isolated record loss with retained publications,
+not a complete Ironic pod restart or publication-file loss.
+
+That run later reached its configured 15-minute deadline while
+`coreos-installer` was writing the disk. The controller shut the target down,
+released both preparation ISOs and ownership, and removed its artifacts
+without manual media changes or a finalizer bypass.
+
+A repeat with a 40-minute timeout also recovered the original Ironic record
+without changing the running guest's identity. Disk preparation and seed
+restoration succeeded, and image precaching started. The guest subsequently
+reported an authenticated failure. IBI-O kept normal installation gated and
+completed shutdown and media cleanup without intervention. The precise guest
+error was not captured before automatic shutdown removed access to its live
+journal.
+
+A diagnostic repeat without record-loss injection streamed the guest journal
+before cleanup. Disk preparation and seed restoration succeeded, and 144 of
+145 images were pulled. The remaining Intel SR-IOV FEC operator bundle at
+`registry.connect.redhat.com/intel/sriov-fec-operator-bundle` was rejected with
+`denied: Token rejected by upstream registry`, including after five guest pull
+attempts. Reading that same manifest from the workstation using the current
+pull-secret file produced the same rejection. Credential fingerprints confirmed
+that the guest's entry for this registry matched the current file and hub
+namespace; no credential values were exposed in the comparison.
+
+The guest's real failure callback gated normal installation, and controller
+cleanup again left the server off with no preparation media inserted and its
+deployment ownership released. The failed ICI retains its host reservation and
+frozen inputs until deletion; attempt credentials, cache and published ISOs
+were removed. The callback currently carries the terminal result rather than
+guest error details, so collect guest logs before automatic cleanup when
+investigating a preparation failure.
+
+After upstream registry access was repaired, the previously rejected manifest
+could be read using the unchanged credentials. A fresh standalone test with a
+40-minute preparation budget repeated target-only Ironic record loss while the
+live preparation service was running. The original Ironic UUID, media journal,
+guest boot ID, service invocation and service start time were preserved during
+recovery. The same attempt then restored the seed, successfully pulled all
+145 images and delivered its authenticated success callback.
+
+The controller revoked the callback token, shut the live environment down,
+released its preparation media and removed attempt artifacts and ownership
+before normal IBI installation. The same ICI completed installation to a
+healthy 4.22.15 cluster, with a Ready node, matching cluster ID and a new disk
+boot identity. The source cluster remained unchanged. No manual media changes,
+status fabrication or finalizer bypass were needed in this run. This qualifies
+isolated record loss with retained publications through ordinary standalone
+IBI installation; it does not include O-Cloud Manager provisioning.
 
 Remaining hardware qualification includes other guest failures, unavailable
-callback delivery after preparation, Ironic restart/database/publication loss,
-and deletion at other boundaries such as disk restoration and artifact cleanup.
+callback delivery after preparation, Ironic restart and publication loss, and
+additional deletion boundaries such as disk restoration and artifact cleanup.
 Independently updated component combinations and other Redfish implementations
-also need qualification. These checks and full O-Cloud Manager integration remain
-separate from the successful tests above.
+also need qualification. These checks and full O-Cloud Manager integration
+remain separate from the successful standalone tests.
