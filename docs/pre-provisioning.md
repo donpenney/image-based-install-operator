@@ -388,9 +388,31 @@ status fabrication or finalizer bypass were needed in this run. This qualifies
 isolated record loss with retained publications through ordinary standalone
 IBI installation; it does not include O-Cloud Manager provisioning.
 
+A later December 1 run sent SIGTERM to Ironic's master process during active
+disk preparation. Its container restarted through the unchanged startup path
+with default SQLite database initialization. Container IDs and restart
+counters confirmed one Ironic container restart while the pod, HTTP server
+and published ISOs remained in place. No individual database records were
+manually deleted in this test.
+
+BMO restored the target's original Ironic UUID and journaled media identity,
+and adoption preserved the live guest's boot ID, preparation-service invocation
+and start time. The same attempt pulled all 145 images, delivered its real
+success callback, released preparation artifacts and completed normal IBI
+installation to a healthy 4.22.15 cluster.
+
+Because database initialization affects every Ironic record, the ordinary
+source host was also automatically re-registered and adopted, with a new Ironic
+UUID. Its BMH spec and annotations, physical power and reset marker (allowing
+observed second-level BMC timestamp jitter), and fulfilled source
+ProvisioningRequest remained unchanged. The test issued no
+source-host patches or BMC power commands. This qualifies the exercised
+container restart with database recreation and retained publications; whole-pod
+replacement and publication-file loss remain separate tests.
+
 Remaining hardware qualification includes other guest failures, unavailable
-callback delivery after preparation, Ironic restart and publication loss, and
-additional deletion boundaries such as disk restoration and artifact cleanup.
+callback delivery after preparation, whole-pod replacement and publication loss,
+and additional deletion boundaries such as disk restoration and artifact cleanup.
 Independently updated component combinations and other Redfish implementations
 also need qualification. These checks and full O-Cloud Manager integration
 remain separate from the successful standalone tests.
