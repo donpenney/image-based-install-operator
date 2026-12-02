@@ -152,6 +152,16 @@ func (r *ImageClusterInstallReconciler) Reconcile(ctx context.Context, req ctrl.
 		}
 		return res, err
 	}
+	if stop, result, err := r.reconcilePreparationGate(ctx, ici); stop || err != nil {
+		return result, err
+	}
+	return r.reconcileInstallation(ctx, log, ici, req)
+}
+
+// reconcileInstallation runs only after deletion handling and the creation gate.
+func (r *ImageClusterInstallReconciler) reconcileInstallation(
+	ctx context.Context, log logrus.FieldLogger, ici *v1alpha1.ImageClusterInstall, req ctrl.Request,
+) (ctrl.Result, error) {
 	if err := validatePreparationHostReference(ici); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1319,6 +1329,17 @@ func (r *ImageClusterInstallReconciler) handleFinalizer(ctx context.Context, log
 			return ctrl.Result{Requeue: true}, true, r.Patch(ctx, ici, patch)
 		}
 		return ctrl.Result{}, false, nil
+	}
+	// An ICI cancelled before any preparation/installation attempt owns no host
+	// media. In particular, never enter legacy cleanup that deletes a DataImage
+	// and reboots merely because the pending object references a BMH.
+	if ici.RequiresPreparation() && ici.Status.PreProvisioning == nil &&
+		ici.Status.BareMetalHostRef == nil && ici.Status.BootTime.IsZero() && !InstallationCompleted(ici) {
+		patch := client.MergeFrom(ici.DeepCopy())
+		if controllerutil.RemoveFinalizer(ici, clusterInstallFinalizerName) {
+			return ctrl.Result{}, true, r.Patch(ctx, ici, patch)
+		}
+		return ctrl.Result{}, true, nil
 	}
 	if s := ici.Status.PreProvisioning; s != nil && s.Phase == v1alpha1.PreparationComplete {
 		// Completion is persisted before releasing the preparation claim.

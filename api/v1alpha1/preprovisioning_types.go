@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"time"
 
+	hivev1 "github.com/openshift/hive/apis/hive/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -67,13 +68,22 @@ type PreProvisioningStatus struct {
 	DeploymentReleased bool `json:"deploymentReleased,omitempty"`
 }
 
+// PreProvisioningCompleted preserves preparation progress independently of
+// normal installation conditions, including while configuration is pending.
+const PreProvisioningCompleted hivev1.ClusterInstallConditionType = "PreProvisioningCompleted"
+
 const (
-	PreparationArtifacts = "PreparingArtifacts"
-	PreparationBooting   = "Booting"
-	PreparationStopping  = "Stopping"
-	PreparationRetry     = "RetryBackoff"
-	PreparationComplete  = "Completed"
-	PreparationFailed    = "Failed"
+	// PreparationRequiredAnnotation gates initial reconciliation until the
+	// orchestrator supplies preProvisioning. It remains on the ICI thereafter.
+	PreparationRequiredAnnotation         = "imageclusterinstall." + Group + "/preparation-required"
+	PreparationConfigurationPendingReason = "PreparationConfigurationPending"
+	PreparationConfigurationInvalidReason = "PreparationConfigurationInvalid"
+	PreparationArtifacts                  = "PreparingArtifacts"
+	PreparationBooting                    = "Booting"
+	PreparationStopping                   = "Stopping"
+	PreparationRetry                      = "RetryBackoff"
+	PreparationComplete                   = "Completed"
+	PreparationFailed                     = "Failed"
 )
 
 func (p *PreProvisioningSpec) AttemptTimeout() time.Duration {
@@ -104,6 +114,41 @@ func (p *PreProvisioningSpec) Validate() error {
 	}
 	if p.ISOServerCACertRef != nil && p.ISOServerCACertRef.Name == "" {
 		return fmt.Errorf("preProvisioning.isoServerCACertRef.name must not be empty")
+	}
+	return nil
+}
+
+// RequiresPreparation also recognizes durable progress when the creation marker
+// is unexpectedly removed. Admission prevents removal through the normal API.
+func (r *ImageClusterInstall) RequiresPreparation() bool {
+	if _, exists := r.Annotations[PreparationRequiredAnnotation]; exists {
+		return true
+	}
+	if r.Spec.PreProvisioning != nil || r.Status.PreProvisioning != nil {
+		return true
+	}
+	for _, condition := range r.Status.Conditions {
+		if condition.Type == PreProvisioningCompleted {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ImageClusterInstall) validatePreparationGate(old *ImageClusterInstall) error {
+	value, exists := r.Annotations[PreparationRequiredAnnotation]
+	if exists && value != "true" {
+		return fmt.Errorf("%s must be true when present", PreparationRequiredAnnotation)
+	}
+	if old == nil {
+		return nil
+	}
+	if _, previouslyRequired := old.Annotations[PreparationRequiredAnnotation]; previouslyRequired && !exists {
+		return fmt.Errorf("%s cannot be removed; supply preProvisioning to satisfy the gate", PreparationRequiredAnnotation)
+	}
+	if _, previouslyRequired := old.Annotations[PreparationRequiredAnnotation]; !previouslyRequired && exists &&
+		(installationStarted(old) || !old.Status.BootTime.IsZero()) {
+		return fmt.Errorf("cannot require preparation after installation has started")
 	}
 	return nil
 }

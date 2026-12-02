@@ -67,6 +67,10 @@ func (r *ImageClusterInstall) ValidateUpdate(old runtime.Object) (admission.Warn
 		return nil, fmt.Errorf("old object is not an ImageClusterInstall")
 	}
 
+	if err := r.validatePreparationGate(oldClusterInstall); err != nil {
+		return nil, err
+	}
+
 	// Allow update if it's not the spec
 	if !isSpecUpdate(oldClusterInstall, r) {
 		return nil, nil
@@ -84,6 +88,9 @@ func (r *ImageClusterInstall) ValidateDelete() (admission.Warnings, error) {
 }
 
 func (r *ImageClusterInstall) validate() error {
+	if err := r.validatePreparationGate(nil); err != nil {
+		return err
+	}
 	if err := r.Spec.PreProvisioning.Validate(); err != nil {
 		return err
 	}

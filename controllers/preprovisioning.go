@@ -71,7 +71,7 @@ func (r *ImageClusterInstallReconciler) preparationStatus(ctx context.Context, i
 	if s.Phase == v1alpha1.PreparationComplete {
 		status = corev1.ConditionTrue
 	}
-	condition := hivev1.ClusterInstallCondition{Type: "PreProvisioningCompleted", Status: status, Reason: s.Phase, Message: s.Message, LastTransitionTime: metav1.Now(), LastProbeTime: metav1.Now()}
+	condition := hivev1.ClusterInstallCondition{Type: v1alpha1.PreProvisioningCompleted, Status: status, Reason: s.Phase, Message: s.Message, LastTransitionTime: metav1.Now(), LastProbeTime: metav1.Now()}
 	found := false
 	for i, old := range ici.Status.Conditions {
 		if old.Type == condition.Type {
@@ -613,4 +613,45 @@ func (r *ImageClusterInstallReconciler) finalizePreparation(ctx context.Context,
 		result, err = r.preparationStatus(ctx, ici)
 	}
 	return true, result, err
+}
+
+// reconcilePreparationGate runs before reading or changing any installation
+// dependency. Waiting does not start an attempt or its timeout. Once an attempt
+// exists, the preparation state machine owns configuration, failure and cleanup.
+func (r *ImageClusterInstallReconciler) reconcilePreparationGate(ctx context.Context, ici *v1alpha1.ImageClusterInstall) (bool, ctrl.Result, error) {
+	if !ici.RequiresPreparation() || ici.Status.PreProvisioning != nil {
+		return false, ctrl.Result{}, nil
+	}
+	reason := v1alpha1.PreparationConfigurationPendingReason
+	message := "Waiting for the orchestrator to supply IBI preparation configuration"
+	value, marked := ici.Annotations[v1alpha1.PreparationRequiredAnnotation]
+	if marked && value != "true" {
+		reason = v1alpha1.PreparationConfigurationInvalidReason
+		message = "The IBI preparation-required annotation must be true"
+	} else if ici.Status.BareMetalHostRef != nil || !ici.Status.BootTime.IsZero() || InstallationCompleted(ici) {
+		reason = v1alpha1.PreparationConfigurationInvalidReason
+		message = "Preparation cannot be enabled after ordinary installation has started"
+	} else if ici.Spec.PreProvisioning != nil {
+		if err := ici.Spec.PreProvisioning.Validate(); err != nil {
+			reason = v1alpha1.PreparationConfigurationInvalidReason
+			message = err.Error()
+		} else {
+			return false, ctrl.Result{}, nil
+		}
+	}
+	patch := client.MergeFromWithOptions(ici.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	changed := false
+	for _, kind := range []hivev1.ClusterInstallConditionType{v1alpha1.PreProvisioningCompleted, hivev1.ClusterInstallRequirementsMet} {
+		if setClusterInstallCondition(&ici.Status.Conditions, hivev1.ClusterInstallCondition{
+			Type: kind, Status: corev1.ConditionFalse, Reason: reason, Message: message,
+		}) {
+			changed = true
+		}
+	}
+	if changed {
+		if err := r.Status().Patch(ctx, ici, patch); err != nil {
+			return true, ctrl.Result{}, fmt.Errorf("record preparation configuration wait: %w", err)
+		}
+	}
+	return true, ctrl.Result{RequeueAfter: preparationPoll}, nil
 }

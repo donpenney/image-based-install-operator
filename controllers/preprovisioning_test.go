@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -27,8 +28,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 type preparationFixture struct {
@@ -693,5 +696,165 @@ func TestPreparationAbsentLeavesOrdinaryHostUntouched(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, f.host) || f.ici.Status.PreProvisioning != nil {
 		t.Fatal("preparation-disabled reconciliation changed the host or created preparation state")
+	}
+}
+
+func TestPreparationCreationGatePreventsDependencySideEffects(t *testing.T) {
+	for _, tc := range []struct {
+		name                                        string
+		marker                                      string
+		removeMarker, invalidConfig, alreadyStarted bool
+		reason                                      string
+	}{
+		{name: "configuration pending", marker: "true", reason: v1alpha1.PreparationConfigurationPendingReason},
+		{name: "false marker blocks", marker: "false", reason: v1alpha1.PreparationConfigurationInvalidReason},
+		{name: "empty marker blocks", reason: v1alpha1.PreparationConfigurationInvalidReason},
+		{name: "invalid configuration blocks", marker: "true", invalidConfig: true, reason: v1alpha1.PreparationConfigurationInvalidReason},
+		{name: "late marker cannot start preparation", marker: "true", alreadyStarted: true, reason: v1alpha1.PreparationConfigurationInvalidReason},
+		{name: "recorded intent survives missing marker", removeMarker: true, reason: v1alpha1.PreparationConfigurationPendingReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPreparationFixture(t)
+			f.ici.Spec.PreProvisioning = nil
+			f.ici.Annotations = map[string]string{v1alpha1.PreparationRequiredAnnotation: tc.marker}
+			if tc.removeMarker {
+				f.ici.Annotations = nil
+			}
+			if tc.invalidConfig {
+				f.ici.Spec.PreProvisioning = &v1alpha1.PreProvisioningSpec{ISOURL: "http://invalid.example.com"}
+			}
+			if err := f.client.Update(t.Context(), f.ici); err != nil {
+				t.Fatal(err)
+			}
+			if tc.alreadyStarted {
+				f.ici.Status.BareMetalHostRef = f.ici.Spec.BareMetalHostRef
+				if err := f.client.Status().Update(t.Context(), f.ici); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.removeMarker {
+				f.ici.Status.Conditions = []hivev1.ClusterInstallCondition{{Type: v1alpha1.PreProvisioningCompleted, Status: corev1.ConditionFalse, Reason: v1alpha1.PreparationConfigurationPendingReason}}
+				if err := f.client.Status().Update(t.Context(), f.ici); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := f.host.DeepCopy()
+			guarded := interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, base client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*v1alpha1.ImageClusterInstall); !ok {
+						return errors.New("gate touched an installation dependency")
+					}
+					return base.Get(ctx, key, obj, opts...)
+				},
+				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+					return errors.New("gate listed installation dependencies")
+				},
+			})
+			for range 2 {
+				r := f.reconciler()
+				r.Client = guarded
+				result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.ici)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.RequeueAfter <= 0 {
+					t.Fatal("configuration wait must be retried after a manager restart")
+				}
+				f.reload(t)
+				if f.ici.Status.PreProvisioning != nil {
+					t.Fatal("waiting must not start an attempt or consume its timeout")
+				}
+				condition := findCondition(f.ici.Status.Conditions, v1alpha1.PreProvisioningCompleted)
+				if condition == nil || condition.Reason != tc.reason || condition.Status != corev1.ConditionFalse {
+					t.Fatalf("unexpected preparation condition: %+v", condition)
+				}
+				if !reflect.DeepEqual(before, f.host) {
+					t.Fatal("gated reconciliation changed the BMH")
+				}
+			}
+		})
+	}
+}
+
+func TestPreparationGateReleaseAndCancellation(t *testing.T) {
+	t.Run("active attempt retains its state machine", func(t *testing.T) {
+		f := newPreparationFixture(t)
+		f.ici.Status.PreProvisioning = &v1alpha1.PreProvisioningStatus{Phase: v1alpha1.PreparationStopping}
+		f.ici.Spec.PreProvisioning = nil
+		if stop, _, err := f.reconciler().reconcilePreparationGate(t.Context(), f.ici); stop || err != nil {
+			t.Fatalf("the creation gate must defer an existing attempt to preparation cleanup: stop=%t err=%v", stop, err)
+		}
+	})
+	t.Run("complete configuration releases gate", func(t *testing.T) {
+		f := newPreparationFixture(t)
+		f.ici.Annotations = map[string]string{v1alpha1.PreparationRequiredAnnotation: "true"}
+		if err := f.client.Update(t.Context(), f.ici); err != nil {
+			t.Fatal(err)
+		}
+		if stop, _, err := f.reconciler().reconcilePreparationGate(t.Context(), f.ici); stop || err != nil {
+			t.Fatalf("valid configuration did not satisfy gate: stop=%t err=%v", stop, err)
+		}
+		f.boot(t)
+		if f.ici.Status.PreProvisioning == nil || f.ici.Status.PreProvisioning.Phase != v1alpha1.PreparationBooting {
+			t.Fatal("released gate must enter the existing preparation lifecycle")
+		}
+	})
+	t.Run("cancel waiting ICI preserves unrelated media", func(t *testing.T) {
+		f := newPreparationFixture(t)
+		f.ici.Annotations = map[string]string{v1alpha1.PreparationRequiredAnnotation: "true"}
+		f.ici.Spec.PreProvisioning = nil
+		if err := f.client.Update(t.Context(), f.ici); err != nil {
+			t.Fatal(err)
+		}
+		image := &bmhv1.DataImage{ObjectMeta: metav1.ObjectMeta{Name: f.host.Name, Namespace: f.host.Namespace}, Spec: bmhv1.DataImageSpec{URL: "https://unrelated.example.com/config.iso"}}
+		if err := f.client.Create(t.Context(), image); err != nil {
+			t.Fatal(err)
+		}
+		before := f.host.DeepCopy()
+		if err := f.client.Delete(t.Context(), f.ici); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.reconciler().Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.ici)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(f.ici), &v1alpha1.ImageClusterInstall{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("cancelled ICI finalizer was not released: %v", err)
+		}
+		if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(image), image); err != nil {
+			t.Fatalf("unrelated DataImage was changed: %v", err)
+		}
+		if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(f.host), f.host); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before, f.host) {
+			t.Fatal("cancelling an unstarted gate must not reboot or change the BMH")
+		}
+	})
+}
+
+func TestPreparationGateStatusFailureStaysClosed(t *testing.T) {
+	f := newPreparationFixture(t)
+	f.ici.Spec.PreProvisioning = nil
+	f.ici.Annotations = map[string]string{v1alpha1.PreparationRequiredAnnotation: "true"}
+	if err := f.client.Update(t.Context(), f.ici); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := errors.New("status temporarily unavailable")
+	r := f.reconciler()
+	r.Client = interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return unavailable
+		},
+	})
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.ici)})
+	if !errors.Is(err, unavailable) {
+		t.Fatalf("status failure must be retriable without opening gate: %v", err)
+	}
+	f.reload(t)
+	if f.ici.Status.PreProvisioning != nil || f.host.Spec.Online || f.host.Spec.Image != nil {
+		t.Fatal("status failure must not start preparation or ordinary installation")
+	}
+	if _, err := f.reconciler().Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.ici)}); err != nil {
+		t.Fatalf("a fresh reconciler must recover the pending gate: %v", err)
 	}
 }

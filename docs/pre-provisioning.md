@@ -451,3 +451,35 @@ and additional deletion boundaries such as disk restoration and artifact cleanup
 Independently updated component combinations and other Redfish implementations
 also need qualification. These checks and full O-Cloud Manager integration
 remain separate from the successful standalone tests.
+
+## Creation gate for an external orchestrator
+
+An orchestrator that supplies `spec.preProvisioning` after SiteConfig creates
+an ImageClusterInstall must set the following annotation **at creation**:
+
+```yaml
+metadata:
+  annotations:
+    imageclusterinstall.extensions.hive.openshift.io/preparation-required: "true"
+```
+
+IBI-O reports `PreparationConfigurationPending` through `PreProvisioningCompleted`
+and `RequirementsMet` while configuration is absent. It performs no ordinary
+installation, host or media operations and starts no preparation attempt timeout.
+The orchestrator must bound configuration delivery separately. Supply the complete
+`spec.preProvisioning` object in one guarded patch to release the wait. Invalid
+configuration remains blocked; the annotation must remain present for the ICI's
+lifetime, including on subsequent SiteConfig renders. Admission rejects its
+removal or a value other than `"true"`. Recorded preparation progress also keeps
+the controller from falling through to ordinary installation if the annotation
+is unexpectedly absent.
+
+Deleting an ICI cancelled before preparation starts removes its finalizer without
+changing its referenced BMH or DataImage. Once preparation starts, existing attempt
+ownership and cleanup apply. ICIs with neither preparation configuration nor the
+creation marker retain the ordinary IBI workflow.
+
+This is the provisional configuration-delivery option for CNF-30312. It avoids a
+new ClusterInstance API field and can be revisited after maintainer discussion.
+It does not remove the requirement to qualify shared SiteConfig field ownership
+and preparation cleanup ordering before integrated deployment.
