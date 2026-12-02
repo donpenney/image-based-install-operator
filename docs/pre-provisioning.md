@@ -108,7 +108,7 @@ again. Retain the source ISO until the workflow and its cleanup have completed.
 
 The ISO needs generic networking and callback units. Existing ISOs do not gain
 this behavior from a configuration DataImage. The guest must already contain
-`jq`, `curl`, `nmstatectl`, `nm-online`, `mount` and `udevadm`; preparation
+`jq`, `curl`, `nmstatectl`, `nm-online`, `mount`, `udevadm` and `systemctl`; preparation
 does not download tools to establish its initial network.
 
 For development, extend a complete installer-generated Ignition and embed it
@@ -143,6 +143,41 @@ or invalid. With no per-host nmstate content, the environment must provide worki
 networking, for example DHCP. Callback retries are bounded by the attempt deadline.
 SSH is available for diagnostics using the key already embedded in the ISO;
 this callback workflow does not require the matching private SSH key in a Secret.
+
+### Integration with ISO builders
+
+The public Go package
+`github.com/openshift/image-based-install-operator/pkg/preparation/bootstrap`
+owns the generic guest assets. ISO builders can call `IgnitionOverride()` and
+set the returned JSON string as `ignitionConfigOverride` in the installer's
+`image-based-installation-config.yaml` before running
+`openshift-install image-based create image`. This uses the installer's existing
+ISO generation interface; a separate helper executable is not required in the
+ISO build container.
+
+The override adds the agent, two support units, and a drop-in file for the
+installer's `install-rhcos-and-restore-seed.service`. It leaves the installer's
+service definition and existing SSH configuration in place. The drop-in is a
+storage file because the installer appends its own units after merging the
+override. Adding another unit entry with the installation service's name at
+that stage would create a duplicate.
+
+Alternatively, `AddIgnition()` extends a complete generated Ignition, as used by
+the development utility above. Choose one integration path for a given ISO.
+Both paths install the same assets. The guest checks the effective installation
+service type, including all drop-ins, before allowing disk preparation to start.
+An unsupported service type fails preparation instead of reporting early success.
+
+`bootstrap.ProtocolVersion` identifies the supported per-attempt configuration
+and callback contract. It does not identify exact asset bytes. Consumers must
+pin the Go module revision and retain the resulting ISO's digest. The bootstrap
+assets contain no attempt token, callback URL, target identity or per-host network
+settings; IBI-O supplies those in the configuration ISO at preparation time.
+
+The installer interface and composition order were checked in its 4.22 source.
+Unit tests validate the generated Ignition and exercise its merge before the
+installer's service is appended. O-Cloud Manager integration and qualification
+of an ISO built through this native override path remain separate work.
 
 ## State, recovery and cleanup
 

@@ -30,6 +30,7 @@ import (
 	"github.com/openshift/image-based-install-operator/api/v1alpha1"
 	"github.com/openshift/image-based-install-operator/internal/credentials"
 	"github.com/openshift/image-based-install-operator/internal/preparation"
+	"github.com/openshift/image-based-install-operator/pkg/preparation/bootstrap"
 )
 
 // Keep this request separate from BMO's controller-owned media identity.
@@ -174,7 +175,7 @@ func (r *ImageClusterInstallReconciler) ensurePreparationArtifact(ctx context.Co
 		if callbackErr != nil {
 			return nil, callbackErr
 		}
-		payload := preparation.Payload{Version: 1, AttemptID: s.AttemptID, HostUID: string(s.HostUID), CallbackURL: callback, Token: base64.RawURLEncoding.EncodeToString(random), CABundle: inputs.CallbackCA, Deadline: s.Deadline.Time, RawNMState: inputs.NMState}
+		payload := preparation.Payload{Version: bootstrap.ProtocolVersion, AttemptID: s.AttemptID, HostUID: string(s.HostUID), CallbackURL: callback, Token: base64.RawURLEncoding.EncodeToString(random), CABundle: inputs.CallbackCA, Deadline: s.Deadline.Time, RawNMState: inputs.NMState}
 		iso, buildErr := preparation.BuildISO(payload)
 		if buildErr != nil {
 			return nil, buildErr

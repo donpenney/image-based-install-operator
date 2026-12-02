@@ -36,6 +36,14 @@ bootstrap)
         "${input}" >/dev/null
     install -m 0600 "${input}" "${config}"
     check_deadline
+    # ExecStartPost is terminal only for the installer's foreground oneshot.
+    # Check the effective unit, including drop-ins supplied outside this package.
+    service_type=$(systemctl show --property=Type --value \
+        install-rhcos-and-restore-seed.service)
+    if [[ ${service_type} != oneshot ]]; then
+        echo 'IBI disk preparation requires Type=oneshot' >&2
+        exit 1
+    fi
     jq -er '.api_version == 1
         and (.raw_nm_state_config | type == "string")' \
         "${runtime_dir}/media/cluster-configuration/manifest.json" >/dev/null

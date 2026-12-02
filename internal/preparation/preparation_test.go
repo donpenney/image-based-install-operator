@@ -6,9 +6,11 @@ package preparation
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +23,7 @@ import (
 
 	diskfs "github.com/diskfs/go-diskfs"
 	"github.com/openshift/image-based-install-operator/api/v1alpha1"
+	"github.com/openshift/image-based-install-operator/pkg/preparation/bootstrap"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,7 +34,7 @@ import (
 )
 
 func TestPreparationISOLayout(t *testing.T) {
-	input := Payload{Version: 1, AttemptID: "attempt", HostUID: "host-uid", Token: "private-attempt-token", CallbackURL: "https://hub.example.com/callback", RawNMState: "interfaces: []\n", Deadline: time.Now().Add(time.Hour)}
+	input := Payload{Version: bootstrap.ProtocolVersion, AttemptID: "attempt", HostUID: "host-uid", Token: "private-attempt-token", CallbackURL: "https://hub.example.com/callback", RawNMState: "interfaces: []\n", Deadline: time.Now().Add(time.Hour)}
 	content, err := BuildISO(input)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +81,7 @@ func TestPreparationISOLayout(t *testing.T) {
 	if err := json.Unmarshal(read("/ibi-preparation/config.json"), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Token != input.Token || payload.AttemptID != input.AttemptID || payload.HostUID != input.HostUID {
+	if payload.Version != bootstrap.ProtocolVersion || payload.Token != input.Token || payload.AttemptID != input.AttemptID || payload.HostUID != input.HostUID {
 		t.Fatal("attempt payload was not preserved")
 	}
 }
@@ -239,31 +242,12 @@ func TestConfigurationISOHasImmutableOwnerAndSupportsRangeFetch(t *testing.T) {
 	}
 }
 
-func TestIgnitionRequiresConfigurationBeforePreparationAndPreservesSSH(t *testing.T) {
-	source := []byte(`{"ignition":{"version":"3.2.0"},"passwd":{"users":[{"name":"core","sshAuthorizedKeys":["existing-key"]}]},"systemd":{"units":[{"name":"install-rhcos-and-restore-seed.service","contents":"[Service]\nType=oneshot\nExecStart=/prepare"}]}}`)
-	output, err := AddIgnition(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, expected := range []string{"existing-key", "ExecStart=/prepare", "Requires=ibi-preparation-bootstrap.service", "ExecStartPost=/usr/local/libexec/ibi-preparation-agent report success", "OnFailure=ibi-preparation-failed.service"} {
-		if !bytes.Contains(output, []byte(expected)) {
-			t.Fatalf("missing %q", expected)
-		}
-	}
-	if _, err := AddIgnition(output); err == nil {
-		t.Fatal("accepted duplicate preparation units")
-	}
-	if _, err := AddIgnition([]byte(`{"ignition":{"version":"3.2.0"}}`)); err == nil {
-		t.Fatal("accepted missing disk preparation service")
-	}
-}
-
 func TestGuestCallbackDoesNotExposeTokenInArguments(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("requires jq")
 	}
 	dir := t.TempDir()
-	script, err := Assets.ReadFile("assets/ibi-preparation-agent")
+	script, err := guestAgent()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +259,7 @@ func TestGuestCallbackDoesNotExposeTokenInArguments(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, "curl"), fakeCurl, 0700); err != nil {
 		t.Fatal(err)
 	}
-	payload := Payload{Version: 1, HostUID: "host-uid", Token: "private-test-token", CallbackURL: "https://hub.example.com/callback", Deadline: time.Now().Add(time.Hour)}
+	payload := Payload{Version: bootstrap.ProtocolVersion, HostUID: "host-uid", Token: "private-test-token", CallbackURL: "https://hub.example.com/callback", Deadline: time.Now().Add(time.Hour)}
 	data, _ := json.Marshal(payload)
 	if err = os.WriteFile(filepath.Join(dir, "config.json"), data, 0600); err != nil {
 		t.Fatal(err)
@@ -317,7 +301,7 @@ func TestGuestReportsPreparationOverVerifiedTLS(t *testing.T) {
 	defer server.Close()
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	dir := t.TempDir()
-	script, err := Assets.ReadFile("assets/ibi-preparation-agent")
+	script, err := guestAgent()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +309,7 @@ func TestGuestReportsPreparationOverVerifiedTLS(t *testing.T) {
 	if err = os.WriteFile(agent, script, 0700); err != nil {
 		t.Fatal(err)
 	}
-	payload := Payload{Version: 1, HostUID: "host-uid", Token: "secret-token", CallbackURL: server.URL + "/preparation-callbacks/target/cluster/ici-uid/attempt", CABundle: string(ca), Deadline: time.Now().Add(5 * time.Second)}
+	payload := Payload{Version: bootstrap.ProtocolVersion, HostUID: "host-uid", Token: "secret-token", CallbackURL: server.URL + "/preparation-callbacks/target/cluster/ici-uid/attempt", CABundle: string(ca), Deadline: time.Now().Add(5 * time.Second)}
 	contents, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -346,30 +330,29 @@ func TestGuestReportsPreparationOverVerifiedTLS(t *testing.T) {
 	}
 }
 
-func TestIgnitionRejectsPrematureCompletionServiceTypes(t *testing.T) {
-	for _, test := range []struct {
-		name, contents, override string
-		valid                    bool
-	}{
-		{name: "oneshot", contents: "[Service]\nType=oneshot\nExecStart=/prepare", valid: true},
-		{name: "implicit simple", contents: "[Service]\nExecStart=/prepare"},
-		{name: "simple", contents: "[Service]\nType=simple\nExecStart=/prepare"},
-		{name: "later drop-in changes type", contents: "[Service]\nType=oneshot\nExecStart=/prepare", override: "[Service]\nType=exec"},
-		{name: "drop-in sets oneshot", contents: "[Service]\nExecStart=/prepare", override: "[Service]\nType=oneshot", valid: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			service := map[string]any{"name": "install-rhcos-and-restore-seed.service", "contents": test.contents}
-			if test.override != "" {
-				service["dropins"] = []any{map[string]any{"name": "99-custom.conf", "contents": test.override}}
-			}
-			input, err := json.Marshal(map[string]any{"ignition": map[string]any{"version": "3.2.0"}, "systemd": map[string]any{"units": []any{service}}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = AddIgnition(input)
-			if (err == nil) != test.valid {
-				t.Fatalf("valid=%v, got %v", test.valid, err)
-			}
-		})
+// Exercise the same guest bytes that external ISO builders receive.
+func guestAgent() ([]byte, error) {
+	content, err := bootstrap.IgnitionOverride()
+	if err != nil {
+		return nil, err
 	}
+	var config struct {
+		Storage struct {
+			Files []struct {
+				Path     string `json:"path"`
+				Contents struct {
+					Source string `json:"source"`
+				} `json:"contents"`
+			} `json:"files"`
+		} `json:"storage"`
+	}
+	if err = json.Unmarshal(content, &config); err != nil {
+		return nil, err
+	}
+	for _, file := range config.Storage.Files {
+		if file.Path == "/usr/local/libexec/ibi-preparation-agent" {
+			return base64.StdEncoding.DecodeString(strings.TrimPrefix(file.Contents.Source, "data:;base64,"))
+		}
+	}
+	return nil, fmt.Errorf("preparation agent missing from Ignition override")
 }

@@ -10,7 +10,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/openshift/image-based-install-operator/internal/preparation"
+	"github.com/openshift/image-based-install-operator/pkg/preparation/bootstrap"
 )
 
 func run(input io.Reader, output io.Writer) error {
@@ -19,7 +19,7 @@ func run(input io.Reader, output io.Writer) error {
 		err = fmt.Errorf("Ignition exceeds 16 MiB")
 	}
 	if err == nil {
-		content, err = preparation.AddIgnition(content)
+		content, err = bootstrap.AddIgnition(content)
 	}
 	if err == nil {
 		_, err = output.Write(append(content, '\n'))

@@ -122,6 +122,7 @@ require (
 	github.com/clarketm/json v1.14.1 // indirect
 	github.com/cncf/xds/go v0.0.0-20251210132809-ee656c7534f5 // indirect
 	github.com/containers/storage v1.54.0 // indirect
+	github.com/coreos/go-json v0.0.0-20230131223807-18775e0fb4fb // indirect
 	github.com/coreos/go-semver v0.3.1 // indirect
 	github.com/coreos/stream-metadata-go v0.4.10-0.20250806142651-4a7d280a6c7b // indirect
 	github.com/coreos/vcontext v0.0.0-20230201181013-d72178a18687 // indirect

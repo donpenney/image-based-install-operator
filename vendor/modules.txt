@@ -574,6 +574,9 @@ github.com/containers/image/v5/docker/reference
 # github.com/containers/storage v1.54.0
 ## explicit; go 1.21
 github.com/containers/storage/pkg/regexp
+# github.com/coreos/go-json v0.0.0-20230131223807-18775e0fb4fb
+## explicit; go 1.18
+github.com/coreos/go-json
 # github.com/coreos/go-semver v0.3.1
 ## explicit; go 1.8
 github.com/coreos/go-semver/semver
@@ -582,11 +585,13 @@ github.com/coreos/go-semver/semver
 github.com/coreos/go-systemd/v22/unit
 # github.com/coreos/ignition/v2 v2.24.0
 ## explicit; go 1.24.0
+github.com/coreos/ignition/v2/config/merge
 github.com/coreos/ignition/v2/config/shared/errors
 github.com/coreos/ignition/v2/config/shared/parse
 github.com/coreos/ignition/v2/config/shared/validations
 github.com/coreos/ignition/v2/config/util
 github.com/coreos/ignition/v2/config/v3_2/types
+github.com/coreos/ignition/v2/config/validate
 # github.com/coreos/stream-metadata-go v0.4.10-0.20250806142651-4a7d280a6c7b
 ## explicit; go 1.18
 github.com/coreos/stream-metadata-go/arch
@@ -594,9 +599,11 @@ github.com/coreos/stream-metadata-go/stream
 github.com/coreos/stream-metadata-go/stream/rhcos
 # github.com/coreos/vcontext v0.0.0-20230201181013-d72178a18687
 ## explicit; go 1.18
+github.com/coreos/vcontext/json
 github.com/coreos/vcontext/path
 github.com/coreos/vcontext/report
 github.com/coreos/vcontext/tree
+github.com/coreos/vcontext/validate
 # github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 ## explicit
 github.com/davecgh/go-spew/spew
