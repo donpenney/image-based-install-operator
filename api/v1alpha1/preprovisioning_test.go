@@ -68,7 +68,7 @@ func TestPreparationGateAdmission(t *testing.T) {
 		{name: "empty marker", change: func(_, next *ImageClusterInstall) { next.Annotations[PreparationRequiredAnnotation] = "" }, reject: true},
 		{name: "removed marker", change: func(_, next *ImageClusterInstall) { next.Annotations = nil }, reject: true},
 		{name: "complete configuration", change: func(_, next *ImageClusterInstall) {
-			next.Spec.PreProvisioning = &PreProvisioningSpec{ISOURL: "https://iso.example.com/live.iso", ISODigest: "sha256:" + strings.Repeat("a", 64)}
+			next.Spec.PreProvisioning = &PreProvisioningSpec{ExpectedHostUID: "host-uid", ISOURL: "https://iso.example.com/live.iso", ISODigest: "sha256:" + strings.Repeat("a", 64)}
 		}},
 		{name: "metadata after preparation starts", change: func(old, next *ImageClusterInstall) {
 			old.Status.PreProvisioning = &PreProvisioningStatus{Phase: PreparationArtifacts}

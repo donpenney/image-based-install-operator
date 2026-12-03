@@ -91,7 +91,7 @@ func (r *ImageClusterInstall) validate() error {
 	if err := r.validatePreparationGate(nil); err != nil {
 		return err
 	}
-	if err := r.Spec.PreProvisioning.Validate(); err != nil {
+	if err := r.ValidatePreparationConfiguration(); err != nil {
 		return err
 	}
 	if err := isValidSSHPublicKey(r.Spec.SSHKey); err != nil {

@@ -339,6 +339,12 @@ spec:
                   PreProvisioning optionally prepares a bare-metal server with an IBI live
                   ISO before starting the normal cluster configuration workflow.
                 properties:
+                  expectedHostUID:
+                    description: |-
+                      ExpectedHostUID binds orchestrated preparation to an allocated BMH object.
+                      It is required for newly configured creation gates and optional for
+                      standalone ICIs, whose attempt still records the observed host identity.
+                    type: string
                   isoDigest:
                     description: ISODigest is the SHA-256 digest of the exact ISO
                       bytes.

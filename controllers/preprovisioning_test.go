@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -787,6 +788,7 @@ func TestPreparationGateReleaseAndCancellation(t *testing.T) {
 	})
 	t.Run("complete configuration releases gate", func(t *testing.T) {
 		f := newPreparationFixture(t)
+		f.ici.Spec.PreProvisioning.ExpectedHostUID = f.host.UID
 		f.ici.Annotations = map[string]string{v1alpha1.PreparationRequiredAnnotation: "true"}
 		if err := f.client.Update(t.Context(), f.ici); err != nil {
 			t.Fatal(err)
@@ -856,5 +858,105 @@ func TestPreparationGateStatusFailureStaysClosed(t *testing.T) {
 	}
 	if _, err := f.reconciler().Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.ici)}); err != nil {
 		t.Fatalf("a fresh reconciler must recover the pending gate: %v", err)
+	}
+}
+
+func (f *preparationFixture) reachHandoff(t *testing.T) {
+	t.Helper()
+	f.boot(t)
+	if code := f.callback(t, "success"); code != 200 {
+		t.Fatalf("success callback HTTP %d", code)
+	}
+	for range 20 {
+		f.reload(t)
+		if f.ici.Status.PreProvisioning.Phase == v1alpha1.PreparationComplete {
+			return
+		}
+		f.tick(t)
+		f.acknowledgeTeardown(t)
+	}
+	t.Fatal("preparation did not reach its durable handoff checkpoint")
+}
+
+func TestPreparationCompletionWaitsForHostRelease(t *testing.T) {
+	f := newPreparationFixture(t)
+	f.reachHandoff(t)
+	condition := findCondition(f.ici.Status.Conditions, v1alpha1.PreProvisioningCompleted)
+	if condition == nil || condition.Status != corev1.ConditionFalse || f.host.Annotations[preparationOwner] == "" {
+		t.Fatal("phase completion must not advertise handoff before host release")
+	}
+	f.tick(t) // Commit the ownership release, retaining False until observed.
+	condition = findCondition(f.ici.Status.Conditions, v1alpha1.PreProvisioningCompleted)
+	if f.host.Annotations[preparationOwner] != "" || condition.Status != corev1.ConditionFalse {
+		t.Fatal("host release must precede its completion acknowledgement")
+	}
+	if f.tick(t) {
+		t.Fatal("normal installation stayed gated after release acknowledgement")
+	}
+	condition = findCondition(f.ici.Status.Conditions, v1alpha1.PreProvisioningCompleted)
+	if condition == nil || condition.Status != corev1.ConditionTrue {
+		t.Fatal("external consumers have no durable positive handoff acknowledgement")
+	}
+	transition := condition.LastTransitionTime
+	f.tick(t)
+	if !findCondition(f.ici.Status.Conditions, v1alpha1.PreProvisioningCompleted).LastTransitionTime.Equal(&transition) {
+		t.Fatal("restart reset the handoff completion timestamp")
+	}
+}
+
+func TestPreparationHandoffDeletionChecksNormalMediaOwnership(t *testing.T) {
+	for _, own := range []bool{false, true} {
+		t.Run(fmt.Sprintf("normal-media-owned-%t", own), func(t *testing.T) {
+			f := newPreparationFixture(t)
+			f.reachHandoff(t)
+			f.tick(t) // Release this preparation's claim before interrupting normal boot.
+			address := "https://unrelated.example.com/config.iso"
+			if own {
+				address = f.reconciler().BaseURL + "/images/" + f.ici.Namespace + "/" + string(f.ici.UID) + ".iso"
+			}
+			image := &bmhv1.DataImage{ObjectMeta: metav1.ObjectMeta{Name: f.host.Name, Namespace: f.host.Namespace}, Spec: bmhv1.DataImageSpec{URL: address}}
+			if err := f.client.Create(t.Context(), image); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.client.Delete(t.Context(), f.ici); err != nil {
+				t.Fatal(err)
+			}
+			f.reload(t)
+			if _, _, err := f.reconciler().handleFinalizer(t.Context(), logrus.New(), f.ici); err != nil {
+				t.Fatal(err)
+			}
+			err := f.client.Get(t.Context(), client.ObjectKeyFromObject(image), image)
+			if own && !apierrors.IsNotFound(err) {
+				t.Fatalf("owned normal media was not cleaned: %v", err)
+			}
+			if !own && err != nil {
+				t.Fatalf("unrelated media was deleted: %v", err)
+			}
+			if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(f.host), f.host); err != nil {
+				t.Fatal(err)
+			}
+			_, reboot := f.host.Annotations[rebootAnnotation]
+			if reboot != own {
+				t.Fatalf("reboot=%t; only owned normal media may trigger legacy cleanup", reboot)
+			}
+		})
+	}
+}
+
+func TestPreparationExpectedHostUIDPreventsReplacementBoot(t *testing.T) {
+	f := newPreparationFixture(t)
+	f.ici.Spec.PreProvisioning.ExpectedHostUID = "original-host-uid"
+	f.ici.Annotations = map[string]string{v1alpha1.PreparationRequiredAnnotation: "true"}
+	if err := f.client.Update(t.Context(), f.ici); err != nil {
+		t.Fatal(err)
+	}
+	before := f.host.DeepCopy()
+	_, err := f.reconciler().startPreparation(t.Context(), f.ici, f.host)
+	if err == nil || !strings.Contains(err.Error(), "was replaced") {
+		t.Fatalf("accepted a replacement host: %v", err)
+	}
+	f.reload(t)
+	if !reflect.DeepEqual(before, f.host) || f.ici.Status.PreProvisioning != nil {
+		t.Fatal("replacement rejection changed host or started an attempt")
 	}
 }

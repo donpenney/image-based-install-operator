@@ -16,6 +16,11 @@ import (
 )
 
 type PreProvisioningSpec struct {
+	// ExpectedHostUID binds orchestrated preparation to an allocated BMH object.
+	// It is required for newly configured creation gates and optional for
+	// standalone ICIs, whose attempt still records the observed host identity.
+	// +optional
+	ExpectedHostUID types.UID `json:"expectedHostUID,omitempty"`
 	// ISOURL is an immutable HTTPS IBI live ISO on an operator-allowed origin.
 	ISOURL string `json:"isoURL"`
 	// ISODigest is the SHA-256 digest of the exact ISO bytes.
@@ -149,6 +154,19 @@ func (r *ImageClusterInstall) validatePreparationGate(old *ImageClusterInstall) 
 	if _, previouslyRequired := old.Annotations[PreparationRequiredAnnotation]; !previouslyRequired && exists &&
 		(installationStarted(old) || !old.Status.BootTime.IsZero()) {
 		return fmt.Errorf("cannot require preparation after installation has started")
+	}
+	return nil
+}
+
+// ValidatePreparationConfiguration checks the complete input released through
+// the gate. Deletion and already bound attempts retain their cleanup paths.
+func (r *ImageClusterInstall) ValidatePreparationConfiguration() error {
+	if err := r.Spec.PreProvisioning.Validate(); err != nil {
+		return err
+	}
+	if r.Annotations[PreparationRequiredAnnotation] == "true" && r.Spec.PreProvisioning != nil &&
+		r.Spec.PreProvisioning.ExpectedHostUID == "" && r.Status.PreProvisioning == nil && r.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("preProvisioning.expectedHostUID is required for a gated preparation")
 	}
 	return nil
 }

@@ -7,6 +7,22 @@ Install the updated IBI-O CRD before deploying the new binaries. BMO uses
 controller-owned annotations for its durable media ownership and does not
 require a CRD change.
 
+For an existing deployment, update the CRD through its Kustomize configuration
+before restarting with the rebuilt image:
+
+```bash
+bin/kustomize build config/crd | \
+  oc --kubeconfig /path/to/hub-kubeconfig apply -f -
+```
+
+The Kustomize patch adds `contracts.hive.openshift.io/clusterinstall: "true"`
+to the CRD. Applying the generated base directly can remove this registration
+label, causing Hive to reject ClusterDeployments that reference
+`ImageClusterInstall`. Verify that Hive's `hive-supported-contracts` ConfigMap
+includes the installer after the update. Applying this CRD-only configuration
+preserves the existing deployment's installation-specific callback and TLS
+settings.
+
 Preparation is optional. An ImageClusterInstall without `preProvisioning`
 continues through the existing installation workflow. The default deployment
 leaves the callback listener disabled and does not require a callback Service
@@ -483,3 +499,15 @@ This is the provisional configuration-delivery option for CNF-30312. It avoids a
 new ClusterInstance API field and can be revisited after maintainer discussion.
 It does not remove the requirement to qualify shared SiteConfig field ownership
 and preparation cleanup ordering before integrated deployment.
+
+A configuring orchestrator must include `preProvisioning.expectedHostUID` in the
+atomic configuration patch. Resolve it from the allocated BareMetalHost and
+verify the intended host reference before supplying configuration. IBI-O rejects
+a replacement BMH with the same name before starting preparation. This field
+requires the matching updated ICI CRD, in addition to the controller image.
+Standalone ICIs without a creation gate may omit it; attempts still bind the
+observed host UID, BMC address and boot MAC before performing host operations.
+
+`status.preProvisioning.phase: Completed` checkpoints media teardown. External
+consumers must wait for `PreProvisioningCompleted=True`, which also acknowledges
+release of the preparation host claim, before starting normal install timing.

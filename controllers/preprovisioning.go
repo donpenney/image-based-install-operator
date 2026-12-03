@@ -67,11 +67,10 @@ func inputSecretName(ici *v1alpha1.ImageClusterInstall) string {
 
 func (r *ImageClusterInstallReconciler) preparationStatus(ctx context.Context, ici *v1alpha1.ImageClusterInstall) (ctrl.Result, error) {
 	s := ici.Status.PreProvisioning
-	status := corev1.ConditionFalse
-	if s.Phase == v1alpha1.PreparationComplete {
-		status = corev1.ConditionTrue
-	}
-	condition := hivev1.ClusterInstallCondition{Type: v1alpha1.PreProvisioningCompleted, Status: status, Reason: s.Phase, Message: s.Message, LastTransitionTime: metav1.Now(), LastProbeTime: metav1.Now()}
+	// Completion includes releasing the host claim. Phase Completed first
+	// checkpoints media teardown; its condition stays False until that last
+	// ownership write has been observed, so external consumers can trust True.
+	condition := hivev1.ClusterInstallCondition{Type: v1alpha1.PreProvisioningCompleted, Status: corev1.ConditionFalse, Reason: s.Phase, Message: s.Message, LastTransitionTime: metav1.Now(), LastProbeTime: metav1.Now()}
 	found := false
 	for i, old := range ici.Status.Conditions {
 		if old.Type == condition.Type {
@@ -206,8 +205,11 @@ func (r *ImageClusterInstallReconciler) ensurePreparationArtifact(ctx context.Co
 
 func (r *ImageClusterInstallReconciler) startPreparation(ctx context.Context, ici *v1alpha1.ImageClusterInstall, host *bmhv1.BareMetalHost) (ctrl.Result, error) {
 	spec := ici.Spec.PreProvisioning
-	if err := spec.Validate(); err != nil {
+	if err := ici.ValidatePreparationConfiguration(); err != nil {
 		return ctrl.Result{}, err
+	}
+	if spec.ExpectedHostUID != "" && spec.ExpectedHostUID != host.UID {
+		return ctrl.Result{}, fmt.Errorf("allocated preparation host was replaced")
 	}
 	if _, err := preparation.Origin(r.Options.PreparationBaseURL); err != nil {
 		return ctrl.Result{}, fmt.Errorf("operator preparation endpoint: %w", err)
@@ -506,21 +508,75 @@ func (r *ImageClusterInstallReconciler) stopPreparation(ctx context.Context, ici
 func (r *ImageClusterInstallReconciler) releaseCompletedPreparation(ctx context.Context, ici *v1alpha1.ImageClusterInstall) (ctrl.Result, error) {
 	s := ici.Status.PreProvisioning
 	host, err := getBMH(ctx, r.Client, &s.HostRef)
-	if apierrors.IsNotFound(err) && s.DeploymentReleased {
+	if apierrors.IsNotFound(err) && s.DeploymentReleased && !ici.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if host.Annotations[preparationOwner] != string(ici.UID) {
-		return ctrl.Result{}, nil
-	}
 	if !s.DeploymentReleased || !preparationHostMatches(s, host) {
+		if s.DeploymentReleased && !ici.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("completed preparation cannot verify released host identity")
 	}
-	patch := client.MergeFromWithOptions(host.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	delete(host.Annotations, preparationOwner)
-	return ctrl.Result{RequeueAfter: preparationPoll}, r.Patch(ctx, host, patch)
+	owner := host.Annotations[preparationOwner]
+	if owner != "" && owner != string(ici.UID) {
+		if !ici.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("prepared host is claimed by another installation")
+	}
+	if owner == string(ici.UID) {
+		patch := client.MergeFromWithOptions(host.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		delete(host.Annotations, preparationOwner)
+		return ctrl.Result{RequeueAfter: preparationPoll}, r.Patch(ctx, host, patch)
+	}
+	if !ici.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	patch := client.MergeFrom(ici.DeepCopy())
+	if setClusterInstallCondition(&ici.Status.Conditions, hivev1.ClusterInstallCondition{
+		Type: v1alpha1.PreProvisioningCompleted, Status: corev1.ConditionTrue,
+		Reason: v1alpha1.PreparationComplete, Message: "Preparation cleanup completed; continuing normal IBI installation",
+	}) {
+		if err := r.Status().Patch(ctx, ici, patch); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{}, nil
+}
+
+// preparationOwnsNormalMedia identifies the narrow handoff window before
+// normal boot has a durable host reference. A completed preparation must not
+// run legacy media deletion/reboot against a subsequently reused host.
+func (r *ImageClusterInstallReconciler) preparationOwnsNormalMedia(ctx context.Context, ici *v1alpha1.ImageClusterInstall) (bool, error) {
+	s := ici.Status.PreProvisioning
+	if ici.Spec.BareMetalHostRef == nil || *ici.Spec.BareMetalHostRef != s.HostRef {
+		return false, nil
+	}
+	host, err := getBMH(ctx, r.Client, &s.HostRef)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !preparationHostMatches(s, host) {
+		return false, nil
+	}
+	image, err := getDataImage(ctx, r.Client, s.HostRef.Namespace, s.HostRef.Name)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	parsed, err := url.Parse(image.Spec.URL)
+	if err != nil {
+		return false, fmt.Errorf("invalid normal configuration image URL: %w", err)
+	}
+	return strings.HasSuffix(parsed.Path, "/images/"+ici.Namespace+"/"+string(ici.UID)+".iso"), nil
 }
 
 func (r *ImageClusterInstallReconciler) finishPreparation(ctx context.Context, ici *v1alpha1.ImageClusterInstall, host *bmhv1.BareMetalHost, deleting bool) (ctrl.Result, error) {
@@ -564,7 +620,7 @@ func (r *ImageClusterInstallReconciler) finishPreparation(ctx context.Context, i
 			return wait, err
 		}
 		s.Phase = v1alpha1.PreparationComplete
-		s.Message = "Server prepared; continuing normal IBI cluster installation"
+		s.Message = "Server prepared; releasing preparation ownership"
 	} else if ici.Spec.PreProvisioning != nil && s.Attempt <= ici.Spec.PreProvisioning.MaxRetries && time.Now().Add(ici.Spec.PreProvisioning.Backoff()).Before(s.OverallDeadline.Time) {
 		s.Phase = v1alpha1.PreparationRetry
 		s.RetryAt = ptr.To(metav1.NewTime(time.Now().Add(ici.Spec.PreProvisioning.Backoff())))
@@ -632,7 +688,7 @@ func (r *ImageClusterInstallReconciler) reconcilePreparationGate(ctx context.Con
 		reason = v1alpha1.PreparationConfigurationInvalidReason
 		message = "Preparation cannot be enabled after ordinary installation has started"
 	} else if ici.Spec.PreProvisioning != nil {
-		if err := ici.Spec.PreProvisioning.Validate(); err != nil {
+		if err := ici.ValidatePreparationConfiguration(); err != nil {
 			reason = v1alpha1.PreparationConfigurationInvalidReason
 			message = err.Error()
 		} else {
@@ -654,4 +710,21 @@ func (r *ImageClusterInstallReconciler) reconcilePreparationGate(ctx context.Con
 		}
 	}
 	return true, ctrl.Result{RequeueAfter: preparationPoll}, nil
+}
+
+// finalizeCompletedPreparation finishes the preparation handoff before legacy
+// installation cleanup, which may otherwise target a reused host's media.
+func (r *ImageClusterInstallReconciler) finalizeCompletedPreparation(ctx context.Context, ici *v1alpha1.ImageClusterInstall) (bool, ctrl.Result, error) {
+	if s := ici.Status.PreProvisioning; s == nil || s.Phase != v1alpha1.PreparationComplete {
+		return false, ctrl.Result{}, nil
+	}
+	result, err := r.releaseCompletedPreparation(ctx, ici)
+	if !result.IsZero() || err != nil {
+		return false, result, err
+	}
+	if ici.Status.BareMetalHostRef != nil || !ici.Status.BootTime.IsZero() {
+		return false, ctrl.Result{}, nil
+	}
+	ownsMedia, err := r.preparationOwnsNormalMedia(ctx, ici)
+	return !ownsMedia, ctrl.Result{}, err
 }

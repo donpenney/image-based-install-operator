@@ -1341,13 +1341,9 @@ func (r *ImageClusterInstallReconciler) handleFinalizer(ctx context.Context, log
 		}
 		return ctrl.Result{}, true, nil
 	}
-	if s := ici.Status.PreProvisioning; s != nil && s.Phase == v1alpha1.PreparationComplete {
-		// Completion is persisted before releasing the preparation claim.
-		// Deletion can interrupt that final normal reconcile.
-		result, err := r.releaseCompletedPreparation(ctx, ici)
-		if !result.IsZero() || err != nil {
-			return result, true, err
-		}
+	skipNormalHostCleanup, completedResult, completedErr := r.finalizeCompletedPreparation(ctx, ici)
+	if !completedResult.IsZero() || completedErr != nil {
+		return completedResult, true, completedErr
 	}
 	if ici.Status.PreProvisioning != nil && ici.Status.PreProvisioning.Phase != v1alpha1.PreparationComplete {
 		stop, result, err := r.finalizePreparation(ctx, ici)
@@ -1395,7 +1391,7 @@ func (r *ImageClusterInstallReconciler) handleFinalizer(ctx context.Context, log
 		return ctrl.Result{}, true, fmt.Errorf("failed to stat config directory %s: %w", lockDir, err)
 	}
 
-	if ici.Spec.BareMetalHostRef != nil {
+	if ici.Spec.BareMetalHostRef != nil && !skipNormalHostCleanup {
 		key := types.NamespacedName{
 			Name:      ici.Spec.BareMetalHostRef.Name,
 			Namespace: ici.Spec.BareMetalHostRef.Namespace,
